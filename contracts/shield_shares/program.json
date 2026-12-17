@@ -1,9 +1,0 @@
-{
-  "program": "shield_shares.aleo",
-  "version": "0.1.0",
-  "description": "Public six-decimal shares in ShieldVault's native ALEO staking vault",
-  "license": "UNLICENSED",
-  "leo": "4.4.5",
-  "dependencies": [],
-  "dev_dependencies": []
-}

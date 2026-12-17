@@ -1,5 +1,6 @@
-// node scripts/local-ledger.mjs  (Node 20+, Leo 4.4.5)
+// node scripts/local-ledger.mjs [--web]  (Node 20+, Leo 4.4.5)
 // Deploy only to an ephemeral loopback ledger. No wallet or real funds are used.
+// --web also exercises the frontend decoder, which needs the web dependencies.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -9,12 +10,13 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
-const VAULT = "shield_vault";
-const SHARES = "shield_shares";
-const READER = "vault_reader";
-const PROGRAMS = [SHARES, "stake_a", "stake_b", VAULT, READER];
-const VAULT_ADDRESS = "aleo172pe7ctx4w83spfav4xngs5dp4n7plydlkxz0yvhx8zagudfwgrqqxdmxk";
+const VAULT = "shield_vault_test_v1";
+const SHARES = "shield_shares_test_v1";
+const READER = "vault_reader_test_v1";
+const PROGRAMS = [SHARES, "shield_stake_a_test_v1", "shield_stake_b_test_v1", VAULT, READER];
+const VAULT_ADDRESS = "aleo1epp9jxvg4cacshlsdma8jcmsx3rv3v4a4h5pv7h8087tuvjhwu9sew8lx2";
 const HOLDER = "aleo1rhgdu77hgyqd3xjj8ucu3jj9r2krwz6mnzyd80gncr5fxcwlh5rsvzp9px";
 const UNIT = 1_000_000n;
 const u128 = (amount) => amount + "u128";
@@ -105,7 +107,9 @@ async function run() {
   };
   async function transact(expected, program, name, ...inputs) {
     const before = await height();
-    leo("execute", "--path", join(cwd, program === READER ? READER : VAULT), program + ".aleo::" + name, ...inputs, "--skip-execute-proof", ...flags);
+    // Rebuilding imports as part of the vault can change their program checksums.
+    // Use the same bytecode as the standalone deployments on this local node.
+    leo("execute", "--no-local", program + ".aleo::" + name, ...inputs, "--skip-execute-proof", ...flags);
     // Leo can exit successfully even for a transaction rejected in finalization.
     const block = await read("block/latest");
     assert.equal(block.header.metadata.height, before + 1);
@@ -132,10 +136,17 @@ async function run() {
     // Block rewards can arrive after the last published vault snapshot.
     const state = await summary();
     const cash = amount(state, "vault_cash") - amount(state, "reserved_payouts");
-    const a = amount(await view("stake_a", "get_live_state"), "total_assets");
-    const b = amount(await view("stake_b", "get_live_state"), "total_assets");
+    const a = amount(await view("shield_stake_a_test_v1", "get_live_state"), "total_assets");
+    const b = amount(await view("shield_stake_b_test_v1", "get_live_state"), "total_assets");
     return { nav: cash + a + b, supply: amount(state, "share_supply") };
   }
+  function checkWeb() {
+    if (process.argv.includes("--web")) {
+      const checker = fileURLToPath(new URL("./check-ledger-web.mjs", import.meta.url));
+      execFileSync(process.execPath, [checker, endpoint + "/testnet", HOLDER], { cwd, env, stdio: "inherit", timeout: 30_000 });
+    }
+  }
+
   const committee = (await read("block/0")).ratifications[0].committee.members;
   const validators = Object.keys(committee).filter(id => committee[id][1] && committee[id][2] < 100).slice(0, 2);
   assert.equal(validators.length, 2);
@@ -188,51 +199,53 @@ async function run() {
   await reject(VAULT, "cancel_withdraw", deferred, u128(UNIT));
 
   // A 23,000 ALEO vault with a 2,000 buffer targets at most 10,500 per strategy.
-  await reject(VAULT, "allocate", "'stake_a'", validators[0], u128(11_000n * UNIT));
-  await execute(VAULT, "allocate", "'stake_a'", validators[0], u128(10_000n * UNIT));
-  await execute(VAULT, "allocate", "'stake_b'", validators[1], u128(10_000n * UNIT));
+  await reject(VAULT, "allocate", "'shield_stake_a_test_v1'", validators[0], u128(11_000n * UNIT));
+  await execute(VAULT, "allocate", "'shield_stake_a_test_v1'", validators[0], u128(10_000n * UNIT));
+  await execute(VAULT, "allocate", "'shield_stake_b_test_v1'", validators[1], u128(10_000n * UNIT));
   // Compare a downstream view of both mappings with the vault's view, then
   // consume the snapshot from a separate program in finalization.
   const snapshot = amount(await summary(), "snapshot_id");
   const report = await view(VAULT, "get_strategy_breakdown");
   const values = [...report.matchAll(/\ballocated_assets:\s*(\d+u128)/g)].map(match => match[1]);
   assert.equal(values.length, 4);
-  assert.equal(await view(READER, "allocation_assets", "'stake_a'"), values[0]);
-  assert.equal(await view(READER, "allocation_assets", "'stake_b'"), values[1]);
-  await execute(READER, "check_snapshot", "'shield_vault'", snapshot + "u64");
-  await reject(READER, "check_snapshot", "'shield_vault'", (snapshot - 1n) + "u64");
+  assert.equal(await view(READER, "allocation_assets", "'shield_stake_a_test_v1'"), values[0]);
+  assert.equal(await view(READER, "allocation_assets", "'shield_stake_b_test_v1'"), values[1]);
+  await execute(READER, "check_snapshot", "'shield_vault_test_v1'", snapshot + "u64");
+  await reject(READER, "check_snapshot", "'shield_vault_test_v1'", (snapshot - 1n) + "u64");
   assert.equal(amount(await summary(), "vault_cash"), 3_000n * UNIT);
-  for (const program of ["stake_a", "stake_b"]) {
+  for (const program of ["shield_stake_a_test_v1", "shield_stake_b_test_v1"]) {
     assert(amount(await view(program, "get_staking_details"), "bonded") >= 10_000n * UNIT);
   }
+  checkWeb();
   await execute(VAULT, "request_withdraw", u128(shares), u128(shares), large);
   assert.equal(await allowance(), "0u128");
   assert.equal(amount(await summary(), "queued_shares"), shares);
   assert.equal(amount(await request(large), "status"), 1n);
+  checkWeb();
   await reject(VAULT, "fund_withdrawal", large, u128(shares));
 
   // The request needs about 1,000 more ALEO. Returning 2,000 partially restores
   // the buffer. The remaining native bond would fall below the minimum.
   const needed = 2_000n * UNIT;
-  await reject(VAULT, "start_unbond", "'stake_a'", large, u128(4_000n * UNIT));
-  const bonded = amount(await view("stake_a", "get_staking_details"), "bonded");
-  await execute(VAULT, "start_unbond", "'stake_a'", large, u128(needed));
-  const details = await view("stake_a", "get_staking_details");
+  await reject(VAULT, "start_unbond", "'shield_stake_a_test_v1'", large, u128(4_000n * UNIT));
+  const bonded = amount(await view("shield_stake_a_test_v1", "get_staking_details"), "bonded");
+  await execute(VAULT, "start_unbond", "'shield_stake_a_test_v1'", large, u128(needed));
+  const details = await view("shield_stake_a_test_v1", "get_staking_details");
   assert.equal(amount(details, "bonded"), 0n);
   assert.equal(amount(details, "unbonding"), bonded);
-  assert.equal(amount(await view("stake_a", "get_strategy_state"), "pending_withdrawal"), needed);
+  assert.equal(amount(await view("shield_stake_a_test_v1", "get_strategy_state"), "pending_withdrawal"), needed);
   const unlock = Number(amount(details, "unlock_height"));
   assert.equal(unlock - await height(), 360);
   const breakdown = await view(VAULT, "get_strategy_breakdown");
-  const staker = breakdown.match(/program_name:\s*'stake_a',\s*program_address:\s*(aleo1\w+)/)[1];
+  const staker = breakdown.match(/program_name:\s*'shield_stake_a_test_v1',\s*program_address:\s*(aleo1\w+)/)[1];
   leo("devnode", "advance", "360", "--socket-addr", address);
   assert.equal(await height(), unlock);
   await execute("credits", "claim_unbond_public", staker);
-  const claimed = await view("stake_a", "get_live_state");
+  const claimed = await view("shield_stake_a_test_v1", "get_live_state");
   assert.equal(amount(claimed, "liquid_assets"), bonded);
   assert.equal(amount(claimed, "total_assets"), bonded);
-  await execute(VAULT, "collect", "'stake_a'", u128(needed));
-  const remaining = await view("stake_a", "get_strategy_state");
+  await execute(VAULT, "collect", "'shield_stake_a_test_v1'", u128(needed));
+  const remaining = await view("shield_stake_a_test_v1", "get_strategy_state");
   assert.equal(amount(remaining, "pending_withdrawal"), 0n);
   assert.equal(amount(remaining, "total_assets"), bonded - needed);
 
@@ -321,15 +334,15 @@ async function run() {
 
   // Let a retirement quote age by one block. The native residual rule must
   // still release the full bond, and the retiring funds must remain in NAV.
-  await execute(VAULT, "retire", "'stake_b'");
-  const lastBond = amount(await view("stake_b", "get_staking_details"), "bonded");
+  await execute(VAULT, "retire", "'shield_stake_b_test_v1'");
+  const lastBond = amount(await view("shield_stake_b_test_v1", "get_staking_details"), "bonded");
   leo("devnode", "advance", "1", "--socket-addr", address);
-  await execute(VAULT, "exit_retired", "'stake_b'", u128(lastBond));
-  const exited = await view("stake_b", "get_staking_details");
+  await execute(VAULT, "exit_retired", "'shield_stake_b_test_v1'", u128(lastBond));
+  const exited = await view("shield_stake_b_test_v1", "get_staking_details");
   assert.equal(amount(exited, "bonded"), 0n);
   assert(amount(exited, "unbonding") >= lastBond);
   assert(amount(await summary(), "total_allocated") >= lastBond);
-  await reject(VAULT, "retire", "'stake_b'");
+  await reject(VAULT, "retire", "'shield_stake_b_test_v1'");
   console.log("Local staking lifecycle passed. Queued payout in microcredits", String(payout));
 }
 
