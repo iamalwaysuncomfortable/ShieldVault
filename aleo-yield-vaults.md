@@ -4,15 +4,14 @@
 
 Depositors pool public ALEO, receive ARC-22 shares and redeem them for ALEO. The first release earns staking rewards across approved validators. It keeps a cash buffer for immediate withdrawals and queues requests that need stake to unbond.
 
-## Three pluggable interfaces
+## Vault and strategy interfaces
 
 | Interface | Responsibility | First implementation |
 | --- | --- | --- |
-| `IVault` | Hold cash, price and issue shares, process withdrawals and enforce allocation limits. | One ALEO vault with one share program and one withdrawal queue. |
+| `IVault` | Hold cash, price and issue shares, process withdrawals and allocate available funds. | One ALEO vault with fixed weights, one share program and one withdrawal queue. |
 | `IStrategy` | Accept ALEO, report its value, start withdrawals and return settled ALEO to the vault. | One instance of the same staking program per validator. |
-| `IAllocationPolicy` | Set target weights across approved strategy instances. | A passive policy with weights fixed at deployment. |
 
-The vault checks the policy’s targets and moves funds. Each strategy handles the calls to its underlying program. Adding a strategy leaves the depositor interface and share accounting unchanged.
+The vault decides how much ALEO to send to each approved strategy. Each strategy handles the calls to its underlying program. Adding a strategy leaves the depositor interface and share accounting unchanged.
 
 The following Leo sketches omit imports and supporting types. They describe the proposed interfaces and have not been compiled.
 
@@ -50,38 +49,21 @@ struct StrategyState {
     total_assets: u128,
     liquid_assets: u128,
     pending_withdrawal: u128,
-    estimated_net_apy_bps: i64,
     valuation_height: u32,
-    yield_height: u32,
 }
 ```
 
 The vault keeps a bounded registry of approved strategy program IDs, addresses, assets and exposure caps. Each instance serves one vault and accepts capital operations only from that vault as immediate caller. Anyone can trigger a valuation derived from verified state. A matching interface alone never authorizes a transfer.
 
-The vault reads `IStrategy@(id)::state.get(true)` for each registered instance. `total_assets` includes all assets still held by the strategy. `liquid_assets` is the portion available to return, and `pending_withdrawal` is the amount the vault has requested but has yet to receive. Neither adds to total assets. The passive policy ignores the two yield fields. Yield estimates never affect share price.
+The vault reads `IStrategy@(id)::state.get(true)` for each registered instance. `total_assets` includes all assets still held by the strategy. `liquid_assets` is the portion available to return, and `pending_withdrawal` is the amount the vault has requested but has yet to receive. Both are already included in `total_assets`. The strategy records the block height of its latest valuation in `valuation_height`.
 
-### IAllocationPolicy
+## How the vault allocates cash
 
-```leo
-interface IAllocationPolicy {
-    fn update_targets(public proposal: AllocationPlan) -> Final;
-    mapping targets: field => AllocationTarget;
-}
+The vault first covers eligible queued withdrawals and replenishes its operating buffer. With one staking instance, it can stake all remaining free cash up to the instance’s cap, subject to the native bonding minimums.
 
-struct AllocationTarget {
-    weight_bps: u16,
-    plan_id: field,
-    valid_until: u32,
-}
-```
+With multiple instances, the vault stores a fixed weight for each in its registry at deployment. Weights total at most 10,000 basis points. Apply them to shareholder net asset value after setting aside the operating buffer. For example, two 50% weights on 90,000 deployable ALEO give each instance a target of 45,000 ALEO.
 
-Each target is keyed by strategy ID. A plan contains the full set of targets, a common ID and an expiry height. The vault pins the policy program. Anyone may trigger a refresh through the vault. The policy accepts `update_targets` only from the vault and verifies the weights, plan ID and expiry against its preset rules. The vault independently enforces its registry, caps and a total weight of at most 10,000 basis points.
-
-Apply weights to shareholder NAV after setting aside the operating buffer. For example, two 50% targets on 90,000 deployable ALEO give each instance a target of 45,000 ALEO. A single instance can have a 100% target. The vault keeps any unallocated balance in cash.
-
-- **New deposits** first cover queued withdrawals and replenish the buffer. Allocate remaining cash to the largest eligible shortfall, up to the target and the instance cap. Leave cash idle if the target cannot be funded within the staking limits.
-- **Withdrawals** use unreserved cash first, then draw from overweight instances before the others. Recalculate the shortfall after each request.
-- **Between cash flows**, the vault leaves stake in place. Changes in yield or weight drift alone never trigger an unbond. There is no manager override. An expired plan blocks new allocations while withdrawals and settlement continue.
+Direct free cash to the eligible instance furthest below its target, up to the target and exposure cap. Leave any excess in cash. When withdrawals require unbonding, draw from instances above target first. Recalculate after each action. Changes in rewards or weight drift alone never trigger an unbond.
 
 ## Share price
 
@@ -171,7 +153,7 @@ Before enabling that strategy, verify that it can exit without an external signe
 
 - A stale quote, unauthorized caller or failed transfer cannot change share supply or vault balances.
 - A keeper cannot change weights, substitute a strategy, redirect funds, bond reserved cash or bypass an eligible withdrawal. A change in rewards alone cannot trigger an unbond.
-- An expired plan blocks new deposits into strategies. It cannot block returns to the vault or payment of funded claims.
+- With one instance, the vault can stake only free cash up to its cap. With several, it enforces the fixed weights on new allocations and leaves any unallocated balance in cash.
 - A 3,000 ALEO unbond from a 12,000 ALEO bond moves all 12,000 into unbonding. Only 3,000 is pending. The excess 9,000 stays in strategy value until returned to the vault.
 - An unbond from B leaves A’s maturity unchanged. A forced exit, third-party claim or cancellation leaves each microcredit counted once.
 - Deferred requests cannot block the queue. Escrowed shares cannot be spent twice. Funded claims survive a pricing pause and cannot be cancelled or paid twice.
