@@ -1,0 +1,12 @@
+{
+  "program": "shield_stake_b_test_v2.aleo",
+  "version": "0.1.0",
+  "description": "ShieldVault native ALEO staking strategy",
+  "license": "UNLICENSED",
+  "leo": "4.4.5",
+  "dependencies": [
+    { "name": "credits.aleo", "location": "network", "path": null, "edition": 0 },
+    { "name": "vault_types", "location": "local", "path": "../vault_types", "edition": null }
+  ],
+  "dev_dependencies": []
+}

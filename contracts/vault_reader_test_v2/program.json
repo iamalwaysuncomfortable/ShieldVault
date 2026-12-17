@@ -1,0 +1,12 @@
+{
+  "program": "vault_reader_test_v2.aleo",
+  "version": "0.2.0",
+  "description": "Example downstream consumer of public ShieldVault snapshots",
+  "license": "UNLICENSED",
+  "leo": "4.4.5",
+  "dependencies": [
+    { "name": "shield_vault_test_v2.aleo", "location": "local", "path": "../shield_vault_test_v2", "edition": null },
+    { "name": "vault_types", "location": "local", "path": "../vault_types", "edition": null }
+  ],
+  "dev_dependencies": []
+}

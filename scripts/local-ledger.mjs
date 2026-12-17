@@ -1,22 +1,35 @@
-// node scripts/local-ledger.mjs [--web]  (Node 20+, Leo 4.4.5)
+// node scripts/local-ledger.mjs [--web | --v2] [--proofs] [--tx-dir /absolute/path]
 // Deploy only to an ephemeral loopback ledger. No wallet or real funds are used.
 // --web also exercises the frontend decoder, which needs the web dependencies.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
-const VAULT = "shield_vault_test_v1";
-const SHARES = "shield_shares_test_v1";
-const READER = "vault_reader_test_v1";
-const PROGRAMS = [SHARES, "shield_stake_a_test_v1", "shield_stake_b_test_v1", VAULT, READER];
-const VAULT_ADDRESS = "aleo1epp9jxvg4cacshlsdma8jcmsx3rv3v4a4h5pv7h8087tuvjhwu9sew8lx2";
+const { values: { v2, web, proofs, "tx-dir": txDir } } = parseArgs({ options: {
+  web: { type: "boolean" }, v2: { type: "boolean" }, proofs: { type: "boolean" }, "tx-dir": { type: "string" },
+} });
+assert(!v2 || !web, "--web checks the v1 client only");
+if (txDir !== undefined) {
+  assert(isAbsolute(txDir), "--tx-dir requires an absolute path");
+  mkdirSync(txDir, { recursive: true, mode: 0o700 });
+}
+const version = v2 ? "v2" : "v1";
+const VAULT = "shield_vault_test_" + version;
+const SHARES = "shield_shares_test_" + version;
+const READER = "vault_reader_test_" + version;
+const STAKES = (v2 ? ["a", "b", "c", "d"] : ["a", "b"]).map(id => "shield_stake_" + id + "_test_" + version);
+const PROGRAMS = [SHARES, ...STAKES, VAULT, READER];
+const VAULT_ADDRESS = v2
+  ? "aleo16ysm2g36wkzsd74ydrexgz09s7zlxlfn0aaszku59wnme675pqqsxwm58c"
+  : "aleo1epp9jxvg4cacshlsdma8jcmsx3rv3v4a4h5pv7h8087tuvjhwu9sew8lx2";
 const HOLDER = "aleo1rhgdu77hgyqd3xjj8ucu3jj9r2krwz6mnzyd80gncr5fxcwlh5rsvzp9px";
 const UNIT = 1_000_000n;
 const u128 = (amount) => amount + "u128";
@@ -24,16 +37,28 @@ const u128 = (amount) => amount + "u128";
 const cwd = mkdtempSync(join(tmpdir(), "shield-ledger-"));
 const env = { PATH: process.env.PATH, HOME: cwd, TMPDIR: cwd };
 const options = { cwd, env: { ...env }, stdio: ["ignore", "pipe", "pipe"] };
-const safe = (value) => String(value).replace(/APrivateKey\w+/g, "[redacted]").replace(/\x1b\[[0-9;]*m/g, "");
+const safe = (value) => String(value).replace(/(?:APrivateKey|AViewKey)\w+/g, "[redacted]").replace(/\x1b\[[0-9;]*m/g, "");
 let devnode;
 let logs = "";
 
 function leo(...args) {
   try {
-    return execFileSync("leo", ["--disable-update-check", ...args], { ...options, encoding: "utf8", timeout: 90_000 });
+    return execFileSync("leo", ["--disable-update-check", ...args], {
+      ...options, encoding: "utf8", timeout: proofs ? 600_000 : 90_000, maxBuffer: 16 * 1024 * 1024,
+    });
   } catch (error) {
     throw new Error(safe([error.message, error.stdout, error.stderr].join("\n")));
   }
+}
+
+function confirmed(block, name) {
+  assert.equal(block.transactions.length, 1);
+  const [tx] = block.transactions;
+  if (txDir) {
+    const output = join(txDir, block.header.metadata.height + "-" + name + ".json");
+    writeFileSync(output, JSON.stringify(tx), { flag: "wx", mode: 0o600 });
+  }
+  return tx;
 }
 
 async function freePort() {
@@ -53,8 +78,10 @@ function amount(struct, field) {
 
 async function run() {
   // Skip the repository's .env, build artifacts, test programs, and all user
-  // key stores. Only the intentionally public Leo devnet fixture is allowed.
+  // key stores. Only the public devnet fixture and temporary test accounts sign.
   mkdirSync(join(cwd, ".aleo"));
+  // Proof mode reuses only the installed public proving parameters.
+  if (proofs) symlinkSync(join(homedir(), ".aleo", "resources"), join(cwd, ".aleo", "resources"), "dir");
   const key = leo("devnode", "--help").match(/APrivateKey\w+/)?.[0];
   assert(key && createHash("sha256").update(key).digest("hex") ===
     "3def408e08b011007f061f49779544e663466ab80d09b7a250f59438d8061404",
@@ -89,8 +116,9 @@ async function run() {
   }
   for (const name of PROGRAMS) {
     const skip = [VAULT, READER].includes(name) ? ["--skip", ...PROGRAMS.slice(0, PROGRAMS.indexOf(name))] : [];
-    leo("deploy", "--path", join(cwd, name), "--skip-deploy-certificate", ...flags, ...skip);
-    const [tx] = (await read("block/latest")).transactions;
+    if (proofs) console.log("Proving deployment", name);
+    leo("deploy", "--path", join(cwd, name), ...(proofs ? [] : ["--skip-deploy-certificate"]), ...flags, ...skip);
+    const tx = confirmed(await read("block/latest"), name);
     assert.equal(tx.type, "deploy");
     assert.equal(tx.status, "accepted");
     assert.equal(tx.transaction.owner.address, HOLDER);
@@ -109,11 +137,12 @@ async function run() {
     const before = await height();
     // Rebuilding imports as part of the vault can change their program checksums.
     // Use the same bytecode as the standalone deployments on this local node.
-    leo("execute", "--no-local", program + ".aleo::" + name, ...inputs, "--skip-execute-proof", ...flags);
+    if (proofs) console.log("Proving", program, name, expected);
+    leo("execute", "--no-local", program + ".aleo::" + name, ...inputs, ...(proofs ? [] : ["--skip-execute-proof"]), ...flags);
     // Leo can exit successfully even for a transaction rejected in finalization.
     const block = await read("block/latest");
     assert.equal(block.header.metadata.height, before + 1);
-    const [tx] = block.transactions;
+    const tx = confirmed(block, name);
     assert.equal(tx.type, "execute");
     assert.equal(tx.status, expected, program + ".aleo/" + name);
     console.log(program + ".aleo/" + name, tx.status);
@@ -126,6 +155,7 @@ async function run() {
   const holdings = () => Promise.all([
     summary(), mapping("credits", "account", VAULT_ADDRESS), view(SHARES, "get_total_supply"),
     balance(HOLDER), balance(VAULT_ADDRESS), allowance(), mapping(VAULT, "queue_head", "true"),
+    mapping(VAULT, "allocation_rows", "true"),
   ]);
   async function reject(...args) {
     const before = await holdings();
@@ -141,14 +171,33 @@ async function run() {
     return { nav: cash + a + b, supply: amount(state, "share_supply") };
   }
   function checkWeb() {
-    if (process.argv.includes("--web")) {
+    if (web) {
       const checker = fileURLToPath(new URL("./check-ledger-web.mjs", import.meta.url));
       execFileSync(process.execPath, [checker, endpoint + "/testnet", HOLDER], { cwd, env, stdio: "inherit", timeout: 30_000 });
     }
   }
 
   const committee = (await read("block/0")).ratifications[0].committee.members;
-  const validators = Object.keys(committee).filter(id => committee[id][1] && committee[id][2] < 100).slice(0, 2);
+  const validators = Object.keys(committee).filter(id => committee[id][1] && committee[id][2] < 100).slice(0, v2 ? STAKES.length + 1 : 2);
+  if (v2) {
+    const { testConfigurableVault } = await import("./ledger-v2.mjs");
+    // Keep the second signer in memory. Use it only against this loopback node.
+    const guest = leo("account", "new", "--network", "testnet");
+    const guestKey = guest.match(/APrivateKey\w+/)?.[0];
+    const guestAddress = guest.match(/aleo1\w+/)?.[0];
+    assert(guestKey && guestAddress && guestAddress !== HOLDER);
+    await execute("credits", "transfer_public", guestAddress, "1000000000u64");
+    async function rejectAsGuest(...args) {
+      options.env.PRIVATE_KEY = guestKey;
+      try { await reject(...args); }
+      finally { options.env.PRIVATE_KEY = key; }
+    }
+    return testConfigurableVault({
+      VAULT, SHARES, READER, VAULT_ADDRESS, HOLDER, STAKES, validators,
+      UNIT, u128, amount, height, execute, reject, rejectAsGuest, mapping, view, summary, balance, request,
+      advance: blocks => leo("devnode", "advance", String(blocks), "--socket-addr", address),
+    });
+  }
   assert.equal(validators.length, 2);
   await execute(VAULT, "initialize", ...validators, u128(UNIT));
   assert.equal(await balance(VAULT_ADDRESS), u128(UNIT));
