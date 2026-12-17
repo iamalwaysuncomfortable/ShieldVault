@@ -1,0 +1,11 @@
+{
+  "program": "shieldvault_eth_v1.aleo",
+  "version": "0.1.0",
+  "description": "One ETH position with a private Aleo receipt for a Morpho vault share balance",
+  "license": "UNLICENSED",
+  "leo": "4.4.5",
+  "dependencies": [
+    { "name": "arc20_eth.aleo", "location": "network", "path": null, "edition": 0 }
+  ],
+  "dev_dependencies": []
+}

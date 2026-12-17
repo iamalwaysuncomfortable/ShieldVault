@@ -1,0 +1,10 @@
+{
+  "name": "shieldvault-eth-contract-tests",
+  "private": true,
+  "scripts": {
+    "test": "node --test ledger.test.mjs"
+  },
+  "devDependencies": {
+    "@provablehq/sdk": "0.13.2"
+  }
+}
