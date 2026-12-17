@@ -1,0 +1,9 @@
+{
+  "program": "vault_types",
+  "version": "0.1.0",
+  "description": "Shared ShieldVault interfaces and public mapping types",
+  "license": "UNLICENSED",
+  "leo": "4.4.5",
+  "dependencies": null,
+  "dev_dependencies": null
+}

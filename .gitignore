@@ -1,0 +1,8 @@
+# Leo build output and local signing configuration
+contracts/**/build/
+contracts/**/outputs/
+contracts/**/imports/
+**/.env
+**/.env.*
+!**/.env.example
+.DS_Store
